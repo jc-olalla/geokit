@@ -1,13 +1,16 @@
 """Functions for reading and writing geographic data."""
 
 import inspect
+import math
 import tomllib
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import requests
 import yaml
@@ -242,6 +245,102 @@ def _resolve_writer(path, writer):
     return writer
 
 
+def _get_metadata_path(path):
+    """Return the sidecar path, including the original output extension."""
+    path = Path(path)
+    return path.with_name(f"{path.name}.meta.yml")
+
+
+def _normalize_metadata(metadata):
+    """Convert metadata to plain YAML types, reporting unsupported values by location."""
+
+    def normalize(value, location):
+        if value is None or value is pd.NA or value is pd.NaT:
+            return None
+        if isinstance(value, (str, np.str_)):
+            return str(value)
+        if isinstance(value, (bool, np.bool_)):
+            return bool(value)
+        if isinstance(value, np.datetime64):
+            return None if np.isnat(value) else str(np.datetime_as_string(value))
+        if isinstance(value, np.timedelta64):
+            if np.isnat(value):
+                return None
+        elif isinstance(value, (int, np.integer)):
+            return int(value)
+        if isinstance(value, (float, np.floating)):
+            value = float(value)
+            return value if math.isfinite(value) else None
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, Path):
+            return value.as_posix()
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                normalized_key = normalize(key, f"{location} key {key!r}")
+                if isinstance(normalized_key, (list, dict)):
+                    raise TypeError(f"{location} key {key!r} must normalize to a scalar")
+                if normalized_key in result:
+                    raise ValueError(
+                        f"Duplicate metadata key after normalization at {location}: {key!r}"
+                    )
+                result[normalized_key] = normalize(item, f"{location}[{key!r}]")
+            return result
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            return normalize(value[()], location)
+        if isinstance(value, (list, tuple, np.ndarray)):
+            return [normalize(item, f"{location}[{i}]") for i, item in enumerate(value)]
+        raise TypeError(f"Unsupported metadata type at {location}: {type(value).__name__}")
+
+    try:
+        return normalize(metadata, "metadata")
+    except RecursionError as exc:
+        raise ValueError(
+            "Metadata is nested too deeply or contains a circular reference"
+        ) from exc
+
+
+def _write_metadata(path, metadata):
+    """Serialize and atomically replace the UTF-8 YAML sidecar for an output."""
+    meta_path = _get_metadata_path(path)
+    document = yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
+    temp_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=meta_path.parent, delete=False
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            temp_file.write(document)
+        temp_path.replace(meta_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def read_metadata(path, required=True):
+    """Read an output's YAML sidecar as a dictionary.
+
+    Pass the output path itself. A missing sidecar raises FileNotFoundError
+    when required is True and returns None otherwise. Invalid YAML or a
+    document whose top level is not a dictionary raises ValueError.
+    """
+    meta_path = _get_metadata_path(path)
+    try:
+        with meta_path.open(encoding="utf-8") as meta_file:
+            metadata = yaml.safe_load(meta_file)
+    except FileNotFoundError:
+        if required:
+            raise
+        return None
+    except (yaml.YAMLError, UnicodeError, ValueError) as exc:
+        raise ValueError(f"Invalid metadata YAML in {meta_path}: {exc}") from exc
+
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Metadata in {meta_path} must contain a dictionary")
+    return metadata
+
+
 def write(
     obj,
     path,
@@ -253,7 +352,10 @@ def write(
     **kwargs,
 ):
     """
-    Write an object to a file and create or update its metadata.
+    Write an object and regenerate its YAML metadata sidecar.
+
+    The sidecar appends .meta.yml to the full output filename. Each write
+    completely replaces the previous sidecar.
 
     Built-in formats:
         CSV (.csv):                  obj.to_csv()
@@ -269,8 +371,8 @@ def write(
     path : str or Path
         Output file path.
     metadata : dict, optional
-        Descriptive metadata (e.g., title, description, author).
-        Existing descriptive fields are preserved unless overwritten.
+        Custom top-level fields, which may contain nested values.
+        The origin field is reserved for automatically generated provenance.
     script : str or Path, optional
         Generating script. Automatically detected if omitted.
     project_root : str or Path, optional
@@ -294,14 +396,15 @@ def write(
 
     writer = _resolve_writer(path, writer)
 
+    if metadata is not None and not isinstance(metadata, dict):
+        raise TypeError("metadata must be a dictionary")
+    if metadata is not None and "origin" in metadata:
+        raise ValueError("The metadata field 'origin' is reserved for geokit")
+
     # Identify generating script
     script = Path(script or inspect.stack()[1].filename).resolve()
     project_root = Path(project_root).resolve() if project_root else script.parent
     script_relative = script.relative_to(project_root).as_posix()
-
-    # Create output directory and write file
-    path.parent.mkdir(parents=True, exist_ok=True)
-    writer(obj, path, **kwargs)
 
     # TODO: Integrate automatic analytical provenance via @gk.trace.
     # Retrieve the lineage document associated with this output from
@@ -309,16 +412,16 @@ def write(
     # Explicit lineage takes precedence over automatically generated lineage.
 
     origin = {
-        **(metadata or {}),
         "script": script_relative,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "lineage": Path(lineage).as_posix() if lineage is not None else None,
     }
 
-    meta_path = path.with_suffix(".meta.yml")
-    meta_path.write_text(
-        yaml.safe_dump({"origin": origin}, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
+    metadata = _normalize_metadata({"origin": origin, **(metadata or {})})
+    yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer(obj, path, **kwargs)
+    _write_metadata(path, metadata)
 
     return path
