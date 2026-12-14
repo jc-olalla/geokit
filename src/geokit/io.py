@@ -236,6 +236,12 @@ def _resolve_writer(path, writer):
             def writer(obj, path, **kw):
                 obj.savefig(path, **kw)
 
+        elif extension == ".html":
+
+            def writer(obj, path, **kw):
+                kw.setdefault("encoding", "utf-8")
+                path.write_text(obj, **kw)
+
         else:
             raise ValueError(f"Unsupported output format: {extension}")
 
@@ -280,7 +286,9 @@ def _normalize_metadata(metadata):
             for key, item in value.items():
                 normalized_key = normalize(key, f"{location} key {key!r}")
                 if isinstance(normalized_key, (list, dict)):
-                    raise TypeError(f"{location} key {key!r} must normalize to a scalar")
+                    raise TypeError(
+                        f"{location} key {key!r} must normalize to a scalar"
+                    )
                 if normalized_key in result:
                     raise ValueError(
                         f"Duplicate metadata key after normalization at {location}: {key!r}"
@@ -291,7 +299,9 @@ def _normalize_metadata(metadata):
             return normalize(value[()], location)
         if isinstance(value, (list, tuple, np.ndarray)):
             return [normalize(item, f"{location}[{i}]") for i, item in enumerate(value)]
-        raise TypeError(f"Unsupported metadata type at {location}: {type(value).__name__}")
+        raise TypeError(
+            f"Unsupported metadata type at {location}: {type(value).__name__}"
+        )
 
     try:
         return normalize(metadata, "metadata")
@@ -369,7 +379,7 @@ def write(
     obj : object
         Object to write, such as a DataFrame, GeoDataFrame, or Figure.
     path : str or Path
-        Output file path.
+        Output file path. Missing parent directories are created automatically.
     metadata : dict, optional
         Custom top-level fields, which may contain nested values.
         The origin field is reserved for automatically generated provenance.
