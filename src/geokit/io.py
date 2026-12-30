@@ -324,7 +324,12 @@ def _normalize_metadata(metadata):
 def _write_metadata(path, metadata):
     """Serialize and atomically replace the UTF-8 YAML sidecar for an output."""
     meta_path = _get_metadata_path(path)
-    document = yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
+    document = yaml.dump(
+        metadata,
+        Dumper=MetadataDumper,
+        sort_keys=False,
+        allow_unicode=True,
+    )
     temp_path = None
     try:
         with NamedTemporaryFile(
@@ -438,12 +443,6 @@ def write(
     }
 
     metadata = _normalize_metadata({"origin": origin, **(metadata or {})})
-    yaml.dump(
-        metadata,
-        Dumper=MetadataDumper,
-        sort_keys=False,
-        allow_unicode=True,
-    )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     writer(obj, path, **kwargs)
