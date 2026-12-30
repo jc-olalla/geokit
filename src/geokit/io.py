@@ -19,6 +19,16 @@ from matplotlib.figure import Figure
 from geokit.spatial import subset_spatial, validate_boundary
 
 
+class MetadataDumper(yaml.SafeDumper):
+    """YAML dumper with blank lines between top-level fields."""
+
+    def write_line_break(self, data=None):
+        super().write_line_break(data)
+
+        if len(self.indents) == 1:
+            super().write_line_break()
+
+
 def read_wfs(
     url,
     layer,
@@ -428,7 +438,12 @@ def write(
     }
 
     metadata = _normalize_metadata({"origin": origin, **(metadata or {})})
-    yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
+    yaml.dump(
+        metadata,
+        Dumper=MetadataDumper,
+        sort_keys=False,
+        allow_unicode=True,
+    )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     writer(obj, path, **kwargs)
